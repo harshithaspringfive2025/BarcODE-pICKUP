@@ -1,0 +1,292 @@
+import { LightningElement, track } from 'lwc';
+import { getBarcodeScanner } from 'lightning/mobileCapabilities';
+import USER_ID from '@salesforce/user/Id';
+import { ShowToastEvent } from 'lightning/platformShowToastEvent';
+
+
+import getTechnicianLocation from '@salesforce/apex/AssetDropOffController.getTechnicianLocation';
+import getAssetBySerial from '@salesforce/apex/AssetDropOffController.getAssetBySerial';
+import createAssetRelocationEvent from '@salesforce/apex/AssetDropOffController.createAssetRelocationEvent';
+import getAvailableLocations from '@salesforce/apex/AssetDropOffController.getAvailableLocations';
+
+export default class BarCode_Dropoff extends LightningElement {
+    barcodeScanner;
+    scannedBarcodes = [];
+    currentUserId = USER_ID;
+
+    @track locationRecord;
+    @track assetRecord;
+    @track availableLocations = [];
+    @track selectedLocationId;
+
+    locationError;
+    assetError;
+    locationsError;
+
+    isProcessing = false;
+
+    connectedCallback() {
+        this.barcodeScanner = getBarcodeScanner();
+        this.loadAvailableLocations();
+        this.fetchTechnicianLocation();
+    }
+
+    // Fetch all available drop-off locations
+    async loadAvailableLocations() {
+        try {
+            const result = await getAvailableLocations();
+            this.availableLocations = result.map(loc => ({
+                label: loc.Name,
+                value: loc.Id,
+                sapId: loc.SAPId__c
+            }));
+        } catch (error) {
+            this.locationsError = error?.body?.message || error.message;
+        }
+    }
+
+    // Fetch technician’s location
+    async fetchTechnicianLocation() {
+        try {
+            this.locationRecord = await getTechnicianLocation({ userId: this.currentUserId });
+        } catch (error) {
+            this.locationError = error?.body?.message || error.message;
+        }
+    }
+
+    // Begin scanning barcode
+    beginScanning() {
+        const scanningOptions = {
+            barcodeTypes: [this.barcodeScanner.barcodeTypes.QR],
+            scannerSize: 'FULLSCREEN',
+            cameraFacing: 'BACK',
+            showSuccessCheckMark: true,
+            enableBulkScan: false
+        };
+
+        if (this.barcodeScanner?.isAvailable()) {
+            this.barcodeScanner.scan(scanningOptions)
+                .then(results => this.processScannedBarcodes(results))
+                .catch(error => this.processError(error))
+                .finally(() => this.barcodeScanner.dismiss());
+        } else {
+            console.warn('BarcodeScanner unavailable. Non-mobile device?');
+        }
+    }
+
+    // Handle barcode scanning results
+    async processScannedBarcodes(barcodes) {
+        const first = Array.isArray(barcodes) && barcodes.length > 0 ? barcodes[0] : null;
+        const serialNumber = first ? first.value : null;
+
+        if (!serialNumber) {
+            this.assetError = 'Serial number not found in scan results.';
+            return;
+        }
+
+        try {
+            this.assetRecord = await getAssetBySerial({ serialNumber });
+            if (!this.assetRecord?.Id) {
+                this.assetError = 'Asset not found for scanned serial number.';
+                return;
+            }
+            this.assetError = null;
+        } catch (e) {
+            this.assetError = e?.body?.message || e.message;
+        }
+    }
+
+    // Handle location selection from dropdown
+    handleLocationChange(event) {
+        this.selectedLocationId = event.detail.value;
+    }
+
+    // Drop off button click → publish platform event
+    // async handleDropOff() {
+    //     if (!this.assetRecord || !this.selectedLocationId || !this.locationRecord) {
+    //         this.assetError = 'Missing data: ensure asset, technician, and destination location are loaded.';
+    //         return;
+    //     }
+
+    //     this.isProcessing = true;
+
+    //     try {
+    //         const destLoc = this.availableLocations.find(l => l.value === this.selectedLocationId);
+    //         const selectedLocationSAPId = destLoc?.sapId;
+
+    //         await createAssetRelocationEvent({
+    //             scannedAssetSAPId: this.assetRecord.SAPId__c,
+    //             sourcePosteTravail: this.locationRecord.SAPPosteTravail__c,
+    //             targetPosteTravail: selectedLocationSAPId
+    //         });
+
+    //         alert('✅ Asset relocation event published successfully.');
+    //         this.assetError = null;
+    //     } catch (error) {
+    //         this.assetError = error?.body?.message || error.message;
+    //     } finally {
+    //         this.isProcessing = false;
+    //     }
+    // }
+
+
+
+    async handleDropOff() {
+    if (!this.assetRecord || !this.selectedLocationId || !this.locationRecord) {
+        this.assetError = 'Missing data: ensure asset, technician, and destination location are loaded.';
+        return;
+    }
+
+    this.isProcessing = true;
+
+    try {
+        const destLoc = this.availableLocations.find(l => l.value === this.selectedLocationId);
+        const selectedLocationSAPId = destLoc?.sapId;
+
+        await createAssetRelocationEvent({
+            scannedAssetSAPId: this.assetRecord.SAPId__c,
+            sourcePosteTravail: this.locationRecord.SAPPosteTravail__c,
+            targetPosteTravail: selectedLocationSAPId
+        });
+
+        
+        this.dispatchEvent(
+            new ShowToastEvent({
+                title: 'Success',
+                message: 'Asset Relocated and Sent To SAP! Succesfully',
+                variant: 'success',
+                mode: 'dismissable'
+            })
+        );
+
+        this.assetError = null;
+
+    } catch (error) {
+        this.assetError = error?.body?.message || error.message;
+
+        
+        this.dispatchEvent(
+            new ShowToastEvent({
+                title: 'Error',
+                message: this.assetError,
+                variant: 'error',
+                mode: 'sticky'
+            })
+        );
+
+    } finally {
+        this.isProcessing = false;
+    }
+}
+
+    // Error handling for scanner
+    processError(error) {
+        if (error.code === 'USER_DISMISSED') {
+            console.log('User cancelled scanning.');
+        } else {
+            console.error('Scan error:', error);
+        }
+    }
+
+    // Disable button when invalid
+    get isDropOffDisabled() {
+        return !this.assetRecord || !this.selectedLocationId || this.isProcessing;
+    }
+
+    // Display scanned values
+    get scannedBarcodesAsString() {
+        return this.scannedBarcodes.map(b => b.value).join('\n');
+    }
+}
+
+
+<template>
+    <div class="slds-text-color_weak slds-m-vertical_large slds-m-horizontal_medium">
+        <p>
+            Tap <strong>Start a Scanning Session</strong> to open a barcode scanner camera view.
+            Position barcodes in the scanner view to scan them.
+        </p>
+        <p>Continue scanning items. Tap Done when you are done scanning.</p>
+    </div>
+
+    <div class="slds-align_absolute-center slds-m-vertical_large">
+        <lightning-button 
+            variant="brand" 
+            icon-name="utility:scan"
+            label="Start a Scanning Session" 
+            title="Start scanning barcodes"
+            onclick={beginScanning}>
+        </lightning-button>
+    </div>
+
+    <!-- Scanned Barcode Display -->
+    <template lwc:if={scannedBarcodes}>
+        <div class="slds-var-m-vertical_large slds-var-p-vertical_medium slds-border_top slds-border_bottom">
+            <p>Scanned barcode values are:</p>
+            <pre>{scannedBarcodesAsString}</pre>
+        </div>
+    </template>
+
+    <!-- Technician Location -->
+    <div class="slds-m-around_medium slds-box slds-theme_default">
+        <h3 class="slds-text-heading_small slds-m-bottom_x-small">Technician Location</h3>
+        <template lwc:if={locationError}>
+            <p class="slds-text-color_error">Error: {locationError}</p>
+        </template>
+        <template lwc:elseif={locationRecord}>
+            <p><strong>Id:</strong> {locationRecord.Id}</p>
+            <p><strong>SAP Poste Travail:</strong> {locationRecord.SAPPosteTravail__c}</p>
+        </template>
+        <template lwc:else>
+            <p class="slds-text-color_weak">No location loaded yet.</p>
+        </template>
+    </div>
+
+    <!-- Asset Details -->
+    <div class="slds-m-around_medium slds-box slds-theme_default">
+        <h3 class="slds-text-heading_small slds-m-bottom_x-small">Asset Details</h3>
+        <template lwc:if={assetError}>
+            <p class="slds-text-color_error">Error: {assetError}</p>
+        </template>
+        <template lwc:elseif={assetRecord}>
+            <p><strong>Name:</strong> {assetRecord.Name}</p>
+            <p><strong>Serial Number:</strong> {assetRecord.SerialNumber}</p>
+            <p><strong>Status:</strong> {assetRecord.Status}</p>
+        </template>
+        <template lwc:else>
+            <p class="slds-text-color_weak">Scan a barcode to lookup an Asset by SerialNumber.</p>
+        </template>
+    </div>
+
+    <!-- Available Drop-off Locations -->
+    <div class="slds-m-around_medium slds-box slds-theme_default">
+        <h3 class="slds-text-heading_small slds-m-bottom_x-small">Select Drop-off Location</h3>
+        <template lwc:if={locationsError}>
+            <p class="slds-text-color_error">Error: {locationsError}</p>
+        </template>
+        <template lwc:elseif={availableLocations.length}>
+            <lightning-combobox
+                name="dropOffLocation"
+                label="Available Locations"
+                value={selectedLocationId}
+                placeholder="Select a location"
+                options={availableLocations}
+                onchange={handleLocationChange}>
+            </lightning-combobox>
+        </template>
+        <template lwc:else>
+            <p class="slds-text-color_weak">Loading available locations...</p>
+        </template>
+    </div>
+
+    <!-- Publish Event -->
+    <div class="slds-align_absolute-center slds-m-vertical_large">
+        <lightning-button 
+            variant="success"
+            label="Drop Off Asset"
+            title="Publish Send_AssetRelocation_to_SAP__e Event"
+            onclick={handleDropOff}
+            disabled={isDropOffDisabled}>
+        </lightning-button>
+    </div>
+</template>
