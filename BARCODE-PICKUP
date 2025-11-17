@@ -1,0 +1,234 @@
+<template>
+    <div class="slds-text-color_weak slds-m-vertical_large slds-m-horizontal_medium">
+        <p>Tap <strong>Start a Scanning Session</strong> to open a barcode scanner camera view. Position barcodes in the
+            scanner view to scan them.</p>
+        <p>Continue scanning items. Tap Done when you are done scanning.</p>
+    </div>
+
+    <div class="slds-align_absolute-center slds-m-vertical_large">
+        <lightning-button 
+            variant="brand" 
+            class="slds-var-m-left_x-small" 
+            icon-name="utility:scan"
+            label="Start a Scanning Session" 
+            title="Start scanning barcodes, until there are no more barcodes to scan"
+            onclick={beginScanning}>
+        </lightning-button>
+    </div>
+
+    <template lwc:if={scannedBarcodes}>
+        <div class="slds-var-m-vertical_large slds-var-p-vertical_medium slds-border_top slds-border_bottom">
+            <p>Scanned barcode values are:</p>
+            <pre>{scannedBarcodesAsString}</pre>
+        </div>
+    </template>
+
+    <!-- Technician Location -->
+    <div class="slds-m-around_medium slds-box slds-theme_default">
+        <h3 class="slds-text-heading_small slds-m-bottom_x-small">Technician Location</h3>
+        
+        <template lwc:if={locationError}>
+            <p class="slds-text-color_error">Error: {locationError}</p>
+        </template>
+
+        <template lwc:elseif={locationRecord}>
+            <p><strong>Id:</strong> {locationRecord.Id}</p>
+            <p><strong>SAP Poste Travail:</strong> {locationRecord.SAPPosteTravail__c}</p>
+        </template>
+
+        <template lwc:else>
+            <p class="slds-text-color_weak">No location loaded yet.</p>
+        </template>
+    </div>
+
+    <!-- Asset Details -->
+    <div class="slds-m-around_medium slds-box slds-theme_default">
+        <h3 class="slds-text-heading_small slds-m-bottom_x-small">Asset Details</h3>
+
+        <template lwc:if={assetError}>
+            <p class="slds-text-color_error">Error: {assetError}</p>
+        </template>
+
+        <template lwc:elseif={assetRecord}>
+            <p><strong>Id:</strong> {assetRecord.Id}</p>
+            <p><strong>Name:</strong> {assetRecord.Name}</p>
+            <p><strong>Serial Number:</strong> {assetRecord.SerialNumber}</p>
+            <p><strong>Status:</strong> {assetRecord.Status}</p>
+            <p><strong>Product2Id:</strong> {assetRecord.Product2Id}</p>
+            <p><strong>AccountId:</strong> {assetRecord.AccountId}</p>
+            <p><strong>LocationId:</strong> {assetRecord.LocationId}</p>
+        </template>
+
+        <template lwc:else>
+            <p class="slds-text-color_weak">Scan a barcode to lookup an Asset by SerialNumber.</p>
+        </template>
+    </div>
+
+    
+</template>
+
+
+
+
+// barcodeScannerMultiScan.js
+import { LightningElement, track } from "lwc";
+import { getBarcodeScanner } from "lightning/mobileCapabilities";
+import USER_ID from '@salesforce/user/Id';
+import getTechnicianLocation from '@salesforce/apex/AssetRelocationControllerM.getTechnicianLocation';
+import getAssetBySerial from '@salesforce/apex/AssetRelocationControllerM.getAssetBySerial';
+import createAssetRelocationEvent from '@salesforce/apex/AssetRelocationControllerM.createAssetRelocationEvent';
+import { ShowToastEvent } from 'lightning/platformShowToastEvent';
+export default class BarcodeScanner extends LightningElement {
+  barcodeScanner;
+  @track scannedBarcodes;
+  currentUserId = USER_ID;
+ 
+  @track locationRecord;
+  @track locationError;
+ 
+  @track assetRecord;
+  @track assetError;
+ 
+  connectedCallback() {
+    this.barcodeScanner = getBarcodeScanner();
+    console.log('Current user Id:', this.currentUserId);
+  }
+ 
+  beginScanning() {
+    // Set your configuration options, including bulk and multi-scanning if desired, in this scanningOptions object
+    const scanningOptions = {
+      barcodeTypes: [this.barcodeScanner.barcodeTypes.QR],
+      scannerSize: "FULLSCREEN",
+      cameraFacing: "BACK",
+      showSuccessCheckMark: true,
+      enableBulkScan: true,
+      enableMultiScan: true,
+    };
+ 
+    // Make sure BarcodeScanner is available before trying to use it
+    if (this.barcodeScanner != null && this.barcodeScanner.isAvailable()) {
+      // Reset scannedBarcodes before starting new scanning session
+      this.scannedBarcodes = [];
+ 
+      // Start scanning barcodes
+      this.barcodeScanner
+        .scan(scanningOptions)
+        .then((results) => {
+          this.processScannedBarcodes(results);
+        })
+        .catch((error) => {
+          this.processError(error);
+        })
+        .finally(() => {
+          this.barcodeScanner.dismiss();
+        });
+    } else {
+      console.log("BarcodeScanner unavailable. Non-mobile device?");
+    }
+  }
+ 
+  async processScannedBarcodes(barcodes) {
+    this.scannedBarcodes = this.scannedBarcodes.concat(barcodes);
+    const first = Array.isArray(barcodes) && barcodes.length > 0 ? barcodes[0] : null;
+    const serialNumber = first ? first.value : null;
+    if (serialNumber) {
+      try {
+        this.assetError = undefined;
+        this.assetRecord = await getAssetBySerial({ serialNumber });
+        // If asset not found, stop the flow here
+        if (!this.assetRecord || !this.assetRecord.Id) {
+          this.assetRecord = undefined;
+          this.assetError = 'Asset does not exist for the scanned serial number';
+          return;
+        }
+      } catch (e2) {
+        this.assetRecord = undefined;
+        this.assetError = e2?.body?.message || e2.message || JSON.stringify(e2);
+        console.error('Error fetching asset by serial:', this.assetError);
+        return;
+      }
+    } else {
+      this.assetRecord = undefined;
+      this.assetError = 'Serial number not found in scan results';
+      return;
+    }
+ 
+    if (this.assetRecord && this.assetRecord.Id) {
+      try {
+        this.locationError = undefined;
+        this.locationRecord = await getTechnicianLocation({ userId: this.currentUserId });
+      } catch (e) {
+        this.locationRecord = undefined;
+        this.locationError = e?.body?.message || e.message || JSON.stringify(e);
+        return;
+      }
+    } else {
+      // Safety guard; should not hit due to early return above, but keeps intent explicit
+      return;
+    }
+ 
+    // 3) Publish Platform Event when both Asset and Location are valid
+    try {
+      // Guard required values:
+      const serialNumberForEvent = this.assetRecord?.SAPId__c;
+      const technicianSAPPosteTravail = this.locationRecord?.SAPPosteTravail__c; // from LocationDTO
+      const assetSAPPosteTravail = this.assetRecord?.Location__r?.SAPPosteTravail__c;
+ 
+      if (!serialNumberForEvent) {
+        this.assetError = 'Missing Asset SerialNumber for event publishing';
+        return;
+      }
+      if (!technicianSAPPosteTravail) {
+        this.locationError = 'Missing Technician Location SAPPosteTravail__c for event publishing';
+        return;
+      }
+      // if (!assetSAPPosteTravail) {
+      //   this.assetError = 'Missing Asset Location SAPPosteTravail__c for event publishing';
+      //   return;
+      // }
+      await createAssetRelocationEvent({
+        scannedAssetSAPId: serialNumberForEvent,
+        sourcePosteTravail: technicianSAPPosteTravail,
+        targetPosteTravail: assetSAPPosteTravail
+      });
+      this.dispatchEvent(
+    new ShowToastEvent({
+        title: 'Success',
+        message: 'Asset Relocated and Sent To SAP! Succesfully',
+        variant: 'success',
+    })
+);
+
+     
+    } catch (e3) {
+      console.error('Error publishing platform event:', e3);
+      this.assetError = e3?.body?.message || e3.message || JSON.stringify(e3);
+      return;
+    }
+  }
+ 
+  processError(error) {
+    // Check to see if user ended scanning
+    if (error.code == "USER_DISMISSED") {
+      console.log("User terminated scanning session.");
+    } else {
+      console.error(error);
+    }
+  }
+ 
+  get scannedBarcodesAsString() {
+    return this.scannedBarcodes.map((barcode) => barcode.value).join("\n");
+  }
+}
+ 
+ <?xml version="1.0" encoding="UTF-8"?>
+<LightningComponentBundle xmlns="http://soap.sforce.com/2006/04/metadata">
+    <apiVersion>62.0</apiVersion>
+    <isExposed>true</isExposed>
+      <targets>
+        <target>lightning__AppPage</target>
+        <target>lightning__RecordPage</target>
+        <target>lightning__HomePage</target>
+        <target>lightning__GlobalAction</target>
+    </targets>
+</LightningComponentBundle>
